@@ -1,18 +1,16 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// Lantern Labyrinth — entrypoint for the make.fun best-maze-game competition
+// (Node 22, standard library only). The game itself is the single static file
+// game/index.html: a seeded procedural maze you explore by lantern light,
+// gathering 3 sun shards per level to unseal the exit portal while wisps hunt
+// you and the flame timer burns down. This program hands the entry in: it
+// copies game/ and screenshots/ beside this file to the output directory and
+// writes dossier.json there with the vendored make.fun library.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +19,59 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// ---- Lantern Labyrinth: the entry this program hands in ----
+
+const GAME = {
+  title: 'Lantern Labyrinth',
+  tagline: 'a maze of sun shards and wisps',
+  description:
+    'Descend five seeded labyrinths by lantern light: gather the 3 sun shards ' +
+    'hidden in each maze to unseal the exit portal, evade the wisps that hunt ' +
+    'you through the corridors, and escape before your flame dies.',
+  tags: ['maze', 'procedural', 'canvas', 'exploration', 'timer'],
+  shardsPerLevel: 3,
+  hintsPerLevel: 3,
+  levels: [
+    { name: 'Ember Gate', cols: 13, rows: 9, wisps: 1 },
+    { name: 'Mossveil Halls', cols: 15, rows: 11, wisps: 2 },
+    { name: 'The Sunken Choir', cols: 17, rows: 11, wisps: 2 },
+    { name: 'Thornspire Deep', cols: 19, rows: 13, wisps: 3 },
+    { name: 'Heart of the Labyrinth', cols: 21, rows: 13, wisps: 4 },
+  ],
+} as const;
+
+/**
+ * The dossier takes the game's name from game/index.html's <title>, so fail
+ * loudly here — before copying anything — if that title ever drifts away
+ * from the name this entry is submitted under.
+ */
+function checkGameTitle(): void {
+  const html = readFileSync(join(here, 'game', 'index.html'), 'utf8');
+  const match = html.match(/<title>([^<]*)<\/title>/i);
+  const pageTitle = match?.[1]?.trim() ?? '';
+  const expected = `${GAME.title} — ${GAME.tagline}`;
+  if (pageTitle !== expected) {
+    throw new Error(
+      `game/index.html <title> is ${JSON.stringify(pageTitle)}, expected ${JSON.stringify(expected)}`,
+    );
+  }
+}
+
+/** One-line summary of the handed-in entry, printed once the dossier is written. */
+function entrySummary(screenshotCount: number): string {
+  const widest = GAME.levels[GAME.levels.length - 1]!;
+  const totalWisps = GAME.levels.reduce((sum, level) => sum + level.wisps, 0);
+  return [
+    `${GAME.title} — ${GAME.tagline}`,
+    `${GAME.levels.length} levels (${GAME.levels[0]!.name} to ${widest.name}, up to ${widest.cols}x${widest.rows})`,
+    `${GAME.shardsPerLevel} sun shards and ${GAME.hintsPerLevel} hints per level, ${totalWisps} wisps in all`,
+    `tags: ${GAME.tags.join(', ')}`,
+    `${screenshotCount} screenshot${screenshotCount === 1 ? '' : 's'}, dossier written to ${join(out, 'dossier.json')}`,
+  ].join(' · ');
+}
+
+checkGameTitle();
 
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
@@ -43,6 +94,10 @@ try {
     join(out, 'dossier.json'),
     buildDossier(out, caps),
   );
+  const screenshotCount = existsSync(join(here, 'screenshots'))
+    ? readdirSync(join(here, 'screenshots')).filter((name) => !name.startsWith('.')).length
+    : 0;
+  console.log(entrySummary(screenshotCount));
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
