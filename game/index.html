@@ -1,0 +1,1398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lantern Labyrinth — a maze of sun shards and wisps</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #070a14; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: pointer; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Lantern Labyrinth: explore the maze, collect three sun shards to open the exit portal, and escape before the lantern fades"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* Lantern Labyrinth — an original procedural maze game.
+   Explore a seeded labyrinth by lantern light, gather three sun shards to
+   unseal the exit portal, dodge the patrolling wisps, and escape before
+   the flame (your timer) dies. Pure canvas + WebAudio, no assets, offline. */
+
+const W = 1280, H = 800;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot') || '';
+const SEED = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+
+const LEVELS = [
+  { name: 'Ember Gate',    cols: 13, rows: 9,  time: 100, wisps: 1, tag: 'Learn the lantern’s reach' },
+  { name: 'Mossveil Halls',cols: 15, rows: 11, time: 115, wisps: 2, tag: 'Wisps drift the green dark' },
+  { name: 'The Sunken Choir', cols: 17, rows: 11, time: 125, wisps: 2, tag: 'Echoes mislead the unwary' },
+  { name: 'Thornspire Deep',  cols: 19, rows: 13, time: 140, wisps: 3, tag: 'Every shortcut has teeth' },
+  { name: 'Heart of the Labyrinth', cols: 21, rows: 13, time: 155, wisps: 4, tag: 'The flame burns fastest here' },
+];
+const DIFFS = [
+  { name: 'Wanderer', timeMul: 1.3,  wispMul: 0.8,  hearts: 4, scoreMul: 1.0,  blurb: 'Long flame, gentle wisps' },
+  { name: 'Keeper',   timeMul: 1.0,  wispMul: 1.0,  hearts: 3, scoreMul: 1.25, blurb: 'The intended descent' },
+  { name: 'Warden',   timeMul: 0.8,  wispMul: 1.25, hearts: 3, scoreMul: 1.6,  blurb: 'Short flame, hungry dark' },
+];
+const COL = {
+  ink: '#e9e4d8', dim: '#9aa3b8', faint: '#5d6880', amber: '#ffb84d', amber2: '#ff8a3d',
+  cyan: '#4de3ff', teal: '#2dd4bf', magenta: '#ff5da2', red: '#ff5d5d', green: '#7ee787',
+  panel: 'rgba(13,18,34,0.92)', panelEdge: 'rgba(255,184,77,0.35)',
+};
+
+/* ---------- seeded randomness ---------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function hash2(x, y, s) {
+  let h = Math.imul(x + 1, 374761393) + Math.imul(y + 1, 668265263) + Math.imul(s + 1, 1442695041);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const dist2 = (ax, ay, bx, by) => (ax - bx) * (ax - bx) + (ay - by) * (ay - by);
+function fmtTime(s) {
+  s = Math.max(0, Math.ceil(s));
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+
+/* ---------- maze generation (recursive backtracker) ---------- */
+function genMaze(cols, rows, rng) {
+  const gw = cols * 2 + 1, gh = rows * 2 + 1;
+  const grid = new Uint8Array(gw * gh).fill(1); // 1 = wall, 0 = floor
+  const seen = new Uint8Array(cols * rows);
+  const stack = [[0, 0]];
+  seen[0] = 1;
+  grid[1 * gw + 1] = 0;
+  const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  while (stack.length) {
+    const [cx, cy] = stack[stack.length - 1];
+    const opts = [];
+    for (const [dx, dy] of DIRS) {
+      const nx = cx + dx, ny = cy + dy;
+      if (nx >= 0 && ny >= 0 && nx < cols && ny < rows && !seen[ny * cols + nx]) opts.push([nx, ny, dx, dy]);
+    }
+    if (!opts.length) { stack.pop(); continue; }
+    const [nx, ny, dx, dy] = opts[(rng() * opts.length) | 0];
+    seen[ny * cols + nx] = 1;
+    grid[(cy * 2 + 1 + dy) * gw + (cx * 2 + 1 + dx)] = 0; // knock the wall between
+    grid[(ny * 2 + 1) * gw + (nx * 2 + 1)] = 0;
+    stack.push([nx, ny]);
+  }
+  // Braid a few loops so chases have escape routes (about 8% of inner walls).
+  for (let y = 1; y < gh - 1; y++) for (let x = 1; x < gw - 1; x++) {
+    if (grid[y * gw + x] !== 1) continue;
+    const horiz = grid[y * gw + x - 1] === 0 && grid[y * gw + x + 1] === 0;
+    const vert = grid[(y - 1) * gw + x] === 0 && grid[(y + 1) * gw + x] === 0;
+    if ((horiz !== vert) && rng() < 0.09) grid[y * gw + x] = 0;
+  }
+  return { grid, gw, gh };
+}
+function bfs(g, sx, sy) {
+  const { grid, gw, gh } = g;
+  const d = new Int32Array(gw * gh).fill(-1);
+  const prev = new Int32Array(gw * gh).fill(-1);
+  const q = [sy * gw + sx];
+  d[q[0]] = 0;
+  for (let head = 0; head < q.length; head++) {
+    const cur = q[head], cx = cur % gw, cy = (cur / gw) | 0;
+    const nb = [cur - 1, cur + 1, cur - gw, cur + gw];
+    const ok = [cx > 0, cx < gw - 1, cy > 0, cy < gh - 1];
+    for (let i = 0; i < 4; i++) {
+      if (!ok[i]) continue;
+      const n = nb[i];
+      if (d[n] !== -1 || grid[n] === 1) continue;
+      d[n] = d[cur] + 1; prev[n] = cur; q.push(n);
+    }
+  }
+  return { d, prev };
+}
+function pathTo(g, bfsRes, tx, ty) {
+  const { gw } = g;
+  let cur = ty * gw + tx;
+  if (bfsRes.d[cur] < 0) return null;
+  const path = [];
+  while (cur !== -1) { path.push([cur % gw, (cur / gw) | 0]); cur = bfsRes.prev[cur]; }
+  return path.reverse();
+}
+
+/* ---------- game state ---------- */
+const S = {
+  mode: 'start',           // start | play | pause | win | lose
+  level: 0, diff: 1, seed: SEED,
+  maze: null, torches: [], explored: null,
+  player: { x: 1.5, y: 1.5, vx: 0, vy: 0, face: 1, moving: false, invuln: 0, tileX: 1, tileY: 1 },
+  shards: [], exit: { x: 1, y: 1 }, wisps: [],
+  timeLeft: 0, timeTotal: 0, steps: 0, hearts: 3, maxHearts: 3,
+  score: 0, totalScore: 0, hints: 3, hintPath: null, hintUntil: 0,
+  dashCd: 0, dashing: 0, clickPath: [], shake: 0, flash: 0, flashCol: '#ffffff',
+  particles: [], floaters: [], trail: [], t: 0, runTime: 0,
+  result: null, message: '', messageUntil: 0, lockedPing: 0, stepSnd: 0,
+  muted: false, best: +(localStorage.getItem('lantern-best') || 0),
+};
+let buttons = [];
+const keys = new Set();
+const mouse = { x: -99, y: -99, down: false };
+
+function setupLevel(levelIdx, diffIdx, seed) {
+  const L = LEVELS[levelIdx], D = DIFFS[diffIdx];
+  const rng = mulberry32(seed * 100003 + levelIdx * 977 + 17);
+  S.level = levelIdx; S.diff = diffIdx; S.seed = seed;
+  S.maze = genMaze(L.cols, L.rows, rng);
+  const g = S.maze;
+  S.explored = new Uint8Array(g.gw * g.gh);
+  const fromStart = bfs(g, 1, 1);
+  // Exit: the farthest reachable tile from the entrance.
+  let bestD = -1, exit = [g.gw - 2, g.gh - 2];
+  for (let y = 1; y < g.gh - 1; y++) for (let x = 1; x < g.gw - 1; x++) {
+    const d = fromStart.d[y * g.gw + x];
+    if (d > bestD) { bestD = d; exit = [x, y]; }
+  }
+  S.exit = { x: exit[0], y: exit[1] };
+  // Shards: far from start, spread apart from each other and the exit.
+  const cand = [];
+  for (let y = 1; y < g.gh - 1; y++) for (let x = 1; x < g.gw - 1; x++) {
+    if (g.grid[y * g.gw + x] === 1) continue;
+    const d = fromStart.d[y * g.gw + x];
+    if (d > bestD * 0.35 && !(x === exit[0] && y === exit[1])) cand.push({ x, y, d, r: rng() });
+  }
+  cand.sort((a, b) => b.r - a.r);
+  S.shards = [];
+  for (const c of cand) {
+    if (S.shards.length >= 3) break;
+    const far = S.shards.every(s => Math.abs(s.x - c.x) + Math.abs(s.y - c.y) >= 9)
+      && Math.abs(exit[0] - c.x) + Math.abs(exit[1] - c.y) >= 5;
+    if (far) S.shards.push({ x: c.x, y: c.y, got: false, phase: rng() * 6.28 });
+  }
+  while (S.shards.length < 3 && cand.length) {
+    const c = cand.pop();
+    if (!S.shards.some(s => s.x === c.x && s.y === c.y)) S.shards.push({ x: c.x, y: c.y, got: false, phase: rng() * 6.28 });
+  }
+  // Wisps spawn deep in the maze, away from the entrance.
+  const spawns = cand.filter(c => c.d > bestD * 0.55);
+  S.wisps = [];
+  for (let i = 0; i < L.wisps; i++) {
+    const c = spawns[(rng() * spawns.length) | 0] || { x: exit[0], y: exit[1] };
+    S.wisps.push({
+      x: c.x + 0.5, y: c.y + 0.5, path: [], repath: rng() * 0.8,
+      speed: (2.05 + levelIdx * 0.14) * D.wispMul, phase: rng() * 6.28, patrol: null,
+    });
+  }
+  // Torches: some wall tiles that face a corridor.
+  S.torches = [];
+  for (let y = 1; y < g.gh - 1; y++) for (let x = 1; x < g.gw - 1; x++) {
+    if (g.grid[y * g.gw + x] !== 1) continue;
+    const faces = g.grid[y * g.gw + x - 1] === 0 || g.grid[y * g.gw + x + 1] === 0
+      || g.grid[(y - 1) * g.gw + x] === 0 || g.grid[(y + 1) * g.gw + x] === 0;
+    if (faces && hash2(x, y, seed + levelIdx) < 0.055) S.torches.push({ x, y, phase: hash2(y, x, seed) * 6.28 });
+  }
+  S.player = { x: 1.5, y: 1.5, vx: 0, vy: 0, face: 1, moving: false, invuln: 0, tileX: 1, tileY: 1 };
+  S.timeTotal = S.timeLeft = Math.round(L.time * D.timeMul);
+  S.steps = 0; S.hearts = S.maxHearts = D.hearts; S.score = 0;
+  S.hints = 3; S.hintPath = null; S.dashCd = 0; S.dashing = 0;
+  S.clickPath = []; S.particles = []; S.floaters = []; S.trail = [];
+  S.shake = 0; S.flash = 0; S.runTime = 0; S.result = null; S.message = '';
+  markExplored();
+  announce('Level ' + (levelIdx + 1) + ', ' + L.name + '. Collect three sun shards.');
+}
+function announce(text) { statusEl.textContent = text; }
+function say(text, secs) { S.message = text; S.messageUntil = S.t + (secs || 2.6); }
+function shardsGot() { return S.shards.filter(s => s.got).length; }
+function markExplored() {
+  const g = S.maze, p = S.player, R = 4.2;
+  const x0 = Math.max(0, Math.floor(p.x - R)), x1 = Math.min(g.gw - 1, Math.ceil(p.x + R));
+  const y0 = Math.max(0, Math.floor(p.y - R)), y1 = Math.min(g.gh - 1, Math.ceil(p.y + R));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    if (dist2(x + 0.5, y + 0.5, p.x, p.y) <= R * R) S.explored[y * g.gw + x] = 1;
+  }
+}
+/* ---------- procedural audio (WebAudio, no assets) ---------- */
+let audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) { try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { /* silent */ } }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+}
+function tone(freq, dur, type, gain, slideTo, delay) {
+  if (S.muted || !audioCtx) return;
+  const t0 = audioCtx.currentTime + (delay || 0);
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t0 + dur);
+  g.gain.setValueAtTime(gain || 0.08, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(audioCtx.destination);
+  o.start(t0); o.stop(t0 + dur + 0.02);
+}
+const sfx = {
+  step() { tone(180 + Math.random() * 60, 0.05, 'triangle', 0.015, 120); },
+  shard() { tone(880, 0.16, 'sine', 0.09); tone(1318, 0.22, 'sine', 0.08, null, 0.07); tone(1760, 0.3, 'sine', 0.06, null, 0.14); },
+  unlock() { [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.28, 'triangle', 0.09, null, i * 0.09)); },
+  hit() { tone(220, 0.25, 'sawtooth', 0.1, 70); tone(110, 0.3, 'square', 0.05, 55); },
+  dash() { tone(400, 0.18, 'sine', 0.05, 980); },
+  hint() { tone(1174, 0.14, 'sine', 0.06); tone(1568, 0.2, 'sine', 0.05, null, 0.08); },
+  locked() { tone(196, 0.16, 'square', 0.05, 147); },
+  click() { tone(660, 0.06, 'triangle', 0.05); },
+  win() { [523, 659, 784, 1046, 1318].forEach((f, i) => tone(f, 0.42, 'triangle', 0.1, null, i * 0.12)); },
+  lose() { [392, 330, 262, 196].forEach((f, i) => tone(f, 0.45, 'sine', 0.09, null, i * 0.16)); },
+};
+
+/* ---------- particles & floating text ---------- */
+function burst(x, y, n, col, speed, life, size) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.283, v = (0.3 + Math.random() * 0.7) * (speed || 2.4);
+    S.particles.push({
+      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 0.6,
+      life: (life || 0.8) * (0.5 + Math.random() * 0.8), max: life || 0.8,
+      col, size: (size || 0.07) * (0.6 + Math.random() * 0.9),
+    });
+  }
+}
+function floater(x, y, text, col) {
+  S.floaters.push({ x, y, text, col: col || COL.amber, life: 1.5 });
+}
+
+/* ---------- movement & collision ---------- */
+function isWall(tx, ty) {
+  const g = S.maze;
+  if (tx < 0 || ty < 0 || tx >= g.gw || ty >= g.gh) return true;
+  return g.grid[ty * g.gw + tx] === 1;
+}
+function collides(x, y, r) {
+  const x0 = Math.floor(x - r), x1 = Math.floor(x + r);
+  const y0 = Math.floor(y - r), y1 = Math.floor(y + r);
+  for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) {
+    if (!isWall(tx, ty)) continue;
+    const cx = clamp(x, tx, tx + 1), cy = clamp(y, ty, ty + 1);
+    if (dist2(x, y, cx, cy) < r * r) return true;
+  }
+  return false;
+}
+function moveActor(a, dx, dy, r) {
+  if (!collides(a.x + dx, a.y, r)) a.x += dx;
+  if (!collides(a.x, a.y + dy, r)) a.y += dy;
+}
+
+/* ---------- flow ---------- */
+function startRun(levelIdx, diffIdx) {
+  S.totalScore = 0;
+  setupLevel(levelIdx, diffIdx, SEED);
+  S.mode = 'play';
+  say('Find the 3 sun shards ✦', 3);
+}
+function finishRun(won, reason) {
+  const D = DIFFS[S.diff];
+  const shardPts = Math.round(shardsGot() * 250 * D.scoreMul);
+  const timePts = won ? Math.round(S.timeLeft * 10 * D.scoreMul) : 0;
+  const heartPts = won ? S.hearts * 300 : 0;
+  const hintPts = won ? S.hints * 50 : 0;
+  const stepPenalty = Math.min(400, S.steps);
+  const total = Math.max(0, shardPts + timePts + heartPts + hintPts - stepPenalty);
+  S.score = total;
+  if (won) S.totalScore += total;
+  const stars = !won ? 0 : (S.hearts >= S.maxHearts && S.timeLeft > S.timeTotal * 0.3) ? 3
+    : (S.timeLeft > S.timeTotal * 0.12 || S.hearts >= 2) ? 2 : 1;
+  S.result = {
+    won, reason, shardPts, timePts, heartPts, hintPts, stepPenalty, total, stars,
+    timeUsed: S.timeTotal - S.timeLeft, steps: S.steps, shards: shardsGot(),
+    hearts: S.hearts, level: S.level, diff: S.diff,
+  };
+  S.mode = won ? 'win' : 'lose';
+  if (won) {
+    burst(S.exit.x + 0.5, S.exit.y + 0.5, 90, COL.cyan, 3.4, 1.4, 0.09);
+    burst(S.player.x, S.player.y, 50, COL.amber, 2.6, 1.2, 0.08);
+    sfx.win();
+    const grand = S.totalScore;
+    if (grand > S.best) { S.best = grand; try { localStorage.setItem('lantern-best', String(grand)); } catch (e) {} }
+    announce('Victory. Score ' + total + '.');
+  } else {
+    S.shake = 0.5; sfx.lose();
+    announce('The lantern fades. ' + reason);
+  }
+}
+function useHint() {
+  if (S.mode !== 'play') return;
+  if (S.hints <= 0) { say('No hints left — trust the minimap', 2); sfx.locked(); return; }
+  const p = S.player;
+  const res = bfs(S.maze, Math.floor(p.x), Math.floor(p.y));
+  let target = null, bestD = Infinity;
+  for (const s of S.shards) {
+    if (s.got) continue;
+    const d = res.d[s.y * S.maze.gw + s.x];
+    if (d >= 0 && d < bestD) { bestD = d; target = s; }
+  }
+  if (!target) target = S.exit;
+  S.hintPath = pathTo(S.maze, res, target.x, target.y);
+  S.hintUntil = S.t + 5;
+  S.hints--;
+  sfx.hint();
+  say(target === S.exit ? 'The portal calls — follow the light' : 'A shard glimmers that way', 2.2);
+}
+function tryDash() {
+  if (S.mode !== 'play' || S.dashCd > 0) return;
+  S.dashing = 0.26; S.dashCd = 2.4;
+  sfx.dash();
+  burst(S.player.x, S.player.y, 10, COL.amber, 1.4, 0.4, 0.06);
+}
+
+/* ---------- update ---------- */
+function update(dt) {
+  S.t += dt;
+  // particles & floaters always breathe
+  for (const pt of S.particles) { pt.life -= dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 1.6 * dt; pt.vx *= 0.96; }
+  S.particles = S.particles.filter(p => p.life > 0);
+  for (const f of S.floaters) { f.life -= dt; f.y -= dt * 0.55; }
+  S.floaters = S.floaters.filter(f => f.life > 0);
+  S.shake = Math.max(0, S.shake - dt * 1.6);
+  S.flash = Math.max(0, S.flash - dt * 2.4);
+  if (S.mode !== 'play' || SHOT) return;
+
+  S.runTime += dt;
+  S.timeLeft -= dt;
+  S.dashCd = Math.max(0, S.dashCd - dt);
+  S.dashing = Math.max(0, S.dashing - dt);
+  S.player.invuln = Math.max(0, S.player.invuln - dt);
+  if (S.timeLeft <= 0) { S.timeLeft = 0; finishRun(false, 'The flame died with shards still lost in the dark.'); return; }
+  if (S.timeLeft < 10.05 && Math.ceil(S.timeLeft) !== Math.ceil(S.timeLeft + dt)) tone(1046, 0.09, 'sine', 0.05);
+
+  // --- player movement: keyboard vector, else click-to-move path
+  const p = S.player;
+  let dx = 0, dy = 0;
+  if (keys.has('left')) dx -= 1;
+  if (keys.has('right')) dx += 1;
+  if (keys.has('up')) dy -= 1;
+  if (keys.has('down')) dy += 1;
+  if (dx || dy) S.clickPath = [];
+  else if (S.clickPath.length) {
+    const [tx, ty] = S.clickPath[0];
+    const gx = tx + 0.5 - p.x, gy = ty + 0.5 - p.y;
+    if (Math.hypot(gx, gy) < 0.09) S.clickPath.shift();
+    else { dx = gx; dy = gy; }
+  }
+  const mag = Math.hypot(dx, dy);
+  p.moving = mag > 0.01;
+  if (p.moving) {
+    const speed = 4.6 * (S.dashing > 0 ? 2.15 : 1);
+    moveActor(p, (dx / mag) * speed * dt, (dy / mag) * speed * dt, 0.31);
+    if (dx) p.face = dx > 0 ? 1 : -1;
+    S.stepSnd -= dt;
+    if (S.stepSnd <= 0) { sfx.step(); S.stepSnd = S.dashing > 0 ? 0.13 : 0.24; }
+    if (S.dashing > 0) S.trail.push({ x: p.x, y: p.y, life: 0.32 });
+  }
+  for (const tr of S.trail) tr.life -= dt;
+  S.trail = S.trail.filter(t => t.life > 0);
+  const tileX = Math.floor(p.x), tileY = Math.floor(p.y);
+  if (tileX !== p.tileX || tileY !== p.tileY) { p.tileX = tileX; p.tileY = tileY; S.steps++; }
+  markExplored();
+
+  // --- shards
+  for (const s of S.shards) {
+    if (s.got) continue;
+    if (dist2(p.x, p.y, s.x + 0.5, s.y + 0.5) < 0.42) {
+      s.got = true;
+      const pts = Math.round(250 * DIFFS[S.diff].scoreMul);
+      floater(s.x + 0.5, s.y + 0.2, '+' + pts + '  ✦ shard ' + shardsGot() + '/3', COL.amber);
+      burst(s.x + 0.5, s.y + 0.5, 34, COL.amber, 2.6, 0.9, 0.08);
+      S.flash = 0.35; S.flashCol = '#ffb84d';
+      if (shardsGot() === 3) { say('The portal is unsealed — escape!', 3.2); sfx.unlock(); burst(S.exit.x + 0.5, S.exit.y + 0.5, 60, COL.cyan, 3, 1.2, 0.08); }
+      else { say('Shard ' + shardsGot() + ' of 3 — ' + (3 - shardsGot()) + ' still hidden', 2.4); sfx.shard(); }
+      announce('Sun shard ' + shardsGot() + ' of 3 collected.');
+    }
+  }
+  // --- exit
+  const ex = S.exit.x + 0.5, ey = S.exit.y + 0.5;
+  if (dist2(p.x, p.y, ex, ey) < 0.3) {
+    if (shardsGot() >= 3) { finishRun(true, ''); return; }
+    if (S.t - S.lockedPing > 1.6) {
+      S.lockedPing = S.t; sfx.locked();
+      floater(ex, ey - 0.6, 'Sealed — ' + (3 - shardsGot()) + ' shard' + (3 - shardsGot() > 1 ? 's' : '') + ' to go', COL.cyan);
+      say('The portal is sealed. Gather every sun shard.', 2.4);
+    }
+  }
+  // --- wisps: chase when close (BFS), patrol otherwise
+  for (const w of S.wisps) {
+    w.repath -= dt;
+    if (w.repath <= 0) {
+      w.repath = 0.75;
+      const res = bfs(S.maze, Math.floor(w.x), Math.floor(w.y));
+      const dPlayer = res.d[Math.floor(p.y) * S.maze.gw + Math.floor(p.x)];
+      if (dPlayer >= 0 && dPlayer <= 15) {
+        w.path = pathTo(S.maze, res, Math.floor(p.x), Math.floor(p.y)) || [];
+        w.patrol = null;
+      } else {
+        if (!w.patrol || (Math.floor(w.x) === w.patrol[0] && Math.floor(w.y) === w.patrol[1])) {
+          for (let tries = 0; tries < 24; tries++) {
+            const tx = 1 + ((Math.random() * (S.maze.gw - 2)) | 0);
+            const ty = 1 + ((Math.random() * (S.maze.gh - 2)) | 0);
+            if (!isWall(tx, ty) && res.d[ty * S.maze.gw + tx] > 6) { w.patrol = [tx, ty]; break; }
+          }
+        }
+        if (w.patrol) w.path = pathTo(S.maze, res, w.patrol[0], w.patrol[1]) || [];
+      }
+    }
+    if (w.path && w.path.length > 1) {
+      const [tx, ty] = w.path[1];
+      const gx = tx + 0.5 - w.x, gy = ty + 0.5 - w.y, m = Math.hypot(gx, gy);
+      if (m < 0.08) w.path.shift();
+      else { w.x += (gx / m) * w.speed * dt; w.y += (gy / m) * w.speed * dt; }
+    }
+    if (Math.random() < dt * 6) {
+      S.particles.push({ x: w.x, y: w.y + 0.25, vx: (Math.random() - 0.5) * 0.3, vy: 0.5, life: 0.6, max: 0.6, col: COL.magenta, size: 0.05 });
+    }
+    if (p.invuln <= 0 && dist2(p.x, p.y, w.x, w.y) < 0.34) {
+      S.hearts--; p.invuln = 2; S.shake = 0.55; S.flash = 0.6; S.flashCol = '#ff5d5d';
+      burst(p.x, p.y, 26, COL.magenta, 2.8, 0.8, 0.08);
+      floater(p.x, p.y - 0.7, '−1 ♥', COL.red);
+      sfx.hit();
+      const kx = p.x - w.x, ky = p.y - w.y, km = Math.hypot(kx, ky) || 1;
+      moveActor(p, (kx / km) * 0.9, (ky / km) * 0.9, 0.31);
+      S.clickPath = [];
+      if (S.hearts <= 0) { finishRun(false, 'The wisps drank the last of your light.'); return; }
+      say('A wisp stole your light — ' + S.hearts + ' heart' + (S.hearts > 1 ? 's' : '') + ' left', 2.4);
+      announce('Hit by a wisp. ' + S.hearts + ' hearts left.');
+    }
+  }
+  if (S.hintPath && S.t > S.hintUntil) S.hintPath = null;
+}
+/* ---------- layout & drawing helpers ---------- */
+const BOARD = { x: 26, y: 26, w: 796, h: 748 };
+const SIDE = { x: 842, y: 26, w: 412, h: 748 };
+function tileGeom() {
+  const g = S.maze;
+  const ts = Math.min(BOARD.w / g.gw, BOARD.h / g.gh);
+  return { ts, ox: BOARD.x + (BOARD.w - ts * g.gw) / 2, oy: BOARD.y + (BOARD.h - ts * g.gh) / 2 };
+}
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function text(str, x, y, size, col, align, weight, font) {
+  ctx.font = (weight || 600) + ' ' + size + 'px ' + (font || '"Segoe UI", system-ui, sans-serif');
+  ctx.fillStyle = col; ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(str, x, y);
+}
+function glowDot(x, y, r, col, alpha) {
+  const gr = ctx.createRadialGradient(x, y, 0, x, y, r);
+  gr.addColorStop(0, col); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = gr;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 6.284); ctx.fill(); ctx.restore();
+}
+function drawButton(x, y, w, h, label, action, opts) {
+  opts = opts || {};
+  const hot = mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h;
+  buttons.push({ x, y, w, h, action });
+  ctx.save();
+  if (opts.primary) {
+    const gr = ctx.createLinearGradient(x, y, x, y + h);
+    gr.addColorStop(0, hot ? '#ffc978' : '#ffb84d'); gr.addColorStop(1, hot ? '#ff9a4d' : '#ff8a3d');
+    ctx.shadowColor = 'rgba(255,150,60,0.55)'; ctx.shadowBlur = hot ? 26 : 16;
+    ctx.fillStyle = gr; rr(x, y, w, h, 14); ctx.fill();
+    ctx.shadowBlur = 0;
+    text(label, x + w / 2, y + h / 2 + 1, opts.size || 21, '#2a1602', 'center', 800);
+  } else {
+    ctx.fillStyle = hot ? 'rgba(70,86,130,0.85)' : 'rgba(30,40,68,0.85)';
+    rr(x, y, w, h, 12); ctx.fill();
+    ctx.strokeStyle = opts.active ? COL.amber : 'rgba(154,163,184,0.4)';
+    ctx.lineWidth = opts.active ? 2.4 : 1.2; rr(x, y, w, h, 12); ctx.stroke();
+    text(label, x + w / 2, y + h / 2 + 1, opts.size || 16, opts.active ? COL.amber : COL.ink, 'center', 700);
+  }
+  ctx.restore();
+}
+function drawBackdrop() {
+  const gr = ctx.createRadialGradient(430, 360, 80, 640, 420, 950);
+  gr.addColorStop(0, '#16203c'); gr.addColorStop(0.55, '#0c1226'); gr.addColorStop(1, '#05070f');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+  // drifting dust motes / stars
+  for (let i = 0; i < 110; i++) {
+    const x = hash2(i, 3, 9) * W, y = hash2(i, 7, 4) * H;
+    const tw = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(S.t * 1.4 + i * 1.7));
+    ctx.fillStyle = 'rgba(210,225,255,' + (tw * 0.5).toFixed(3) + ')';
+    ctx.beginPath(); ctx.arc(x, y, hash2(i, 11, 2) * 1.6 + 0.4, 0, 6.284); ctx.fill();
+  }
+  glowDot(240, 120, 340, 'rgba(255,150,60,0.20)', 0.5);
+  glowDot(1120, 700, 380, 'rgba(45,212,191,0.16)', 0.5);
+}
+
+/* ---------- the maze board ---------- */
+function drawBoard() {
+  const g = S.maze, { ts, ox, oy } = tileGeom();
+  const p = S.player;
+  ctx.save();
+  if (S.shake > 0) ctx.translate((Math.random() - 0.5) * S.shake * 14, (Math.random() - 0.5) * S.shake * 14);
+  // frame
+  ctx.shadowColor = 'rgba(0,0,0,0.65)'; ctx.shadowBlur = 34; ctx.shadowOffsetY = 10;
+  ctx.fillStyle = '#0a0f20'; rr(ox - 12, oy - 12, ts * g.gw + 24, ts * g.gh + 24, 18); ctx.fill();
+  ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+  ctx.strokeStyle = 'rgba(255,184,77,0.4)'; ctx.lineWidth = 2;
+  rr(ox - 12, oy - 12, ts * g.gw + 24, ts * g.gh + 24, 18); ctx.stroke();
+  ctx.strokeStyle = 'rgba(77,227,255,0.16)'; ctx.lineWidth = 1;
+  rr(ox - 6, oy - 6, ts * g.gw + 12, ts * g.gh + 12, 14); ctx.stroke();
+
+  for (let y = 0; y < g.gh; y++) for (let x = 0; x < g.gw; x++) {
+    const px = ox + x * ts, py = oy + y * ts;
+    const seen = S.explored[y * g.gw + x];
+    const dPlayer = Math.hypot(x + 0.5 - p.x, y + 0.5 - p.y);
+    const lit = clamp(1.18 - dPlayer / 13, 0.58, 1.06); // lantern falloff, maze stays readable
+    if (g.grid[y * g.gw + x] === 1) {
+      const hsh = hash2(x, y, S.seed + S.level);
+      const top = 66 + hsh * 24, base = 42 + hsh * 14;
+      const gr = ctx.createLinearGradient(px, py, px, py + ts);
+      gr.addColorStop(0, 'rgb(' + ((top + 44) * lit | 0) + ',' + ((top + 60) * lit | 0) + ',' + ((top + 112) * lit | 0) + ')');
+      gr.addColorStop(0.5, 'rgb(' + ((base + 42) * lit | 0) + ',' + ((base + 56) * lit | 0) + ',' + ((base + 102) * lit | 0) + ')');
+      gr.addColorStop(1, 'rgb(' + ((base + 16) * lit | 0) + ',' + ((base + 26) * lit | 0) + ',' + ((base + 62) * lit | 0) + ')');
+      ctx.fillStyle = gr; ctx.fillRect(px, py, ts + 0.5, ts + 0.5);
+      // bright cap edge so walls read as raised stone
+      ctx.fillStyle = 'rgba(205,222,255,' + (0.5 * lit) + ')';
+      ctx.fillRect(px, py, ts + 0.5, Math.max(2, ts * 0.1));
+      // stone seams + moss
+      ctx.strokeStyle = 'rgba(6,10,22,' + (0.5 * lit) + ')'; ctx.lineWidth = 1;
+      ctx.strokeRect(px + 0.5, py + 0.5, ts - 1, ts - 1);
+      if (hsh > 0.72) {
+        ctx.fillStyle = 'rgba(64,160,110,' + (0.5 * lit) + ')';
+        ctx.beginPath();
+        ctx.arc(px + ts * (0.25 + hsh * 0.5), py + ts * 0.78, ts * 0.13, 0, 6.284);
+        ctx.arc(px + ts * 0.62, py + ts * 0.86, ts * 0.09, 0, 6.284); ctx.fill();
+      }
+      if (hsh < 0.1) { // carved rune glint
+        ctx.strokeStyle = 'rgba(77,227,255,' + (0.4 * lit) + ')'; ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(px + ts * 0.5, py + ts * 0.28); ctx.lineTo(px + ts * 0.68, py + ts * 0.55);
+        ctx.lineTo(px + ts * 0.5, py + ts * 0.78); ctx.lineTo(px + ts * 0.34, py + ts * 0.55);
+        ctx.closePath(); ctx.stroke();
+      }
+    } else {
+      const hsh = hash2(x * 3, y * 5, S.seed);
+      const warm = seen ? 1.1 : 0.88;
+      const rC = (30 + hsh * 10) * lit * warm, gC = (44 + hsh * 12) * lit * warm, bC = (68 + hsh * 15) * lit * warm;
+      ctx.fillStyle = 'rgb(' + (rC | 0) + ',' + (gC | 0) + ',' + (bC | 0) + ')';
+      ctx.fillRect(px, py, ts + 0.5, ts + 0.5);
+      ctx.strokeStyle = 'rgba(10,16,32,0.55)'; ctx.lineWidth = 1;
+      ctx.strokeRect(px + 0.5, py + 0.5, ts - 1, ts - 1);
+      // floor speckles & cracks
+      ctx.fillStyle = 'rgba(190,205,235,' + (0.16 * lit) + ')';
+      for (let i = 0; i < 3; i++) {
+        const sx = px + hash2(x, y, i * 7 + 1) * ts, sy = py + hash2(y, x, i * 13 + 2) * ts;
+        ctx.fillRect(sx, sy, 1.8, 1.8);
+      }
+      if (hsh > 0.86) {
+        ctx.strokeStyle = 'rgba(8,12,24,' + (0.6 * lit) + ')';
+        ctx.beginPath();
+        ctx.moveTo(px + ts * 0.15, py + ts * 0.8);
+        ctx.lineTo(px + ts * 0.45, py + ts * 0.5); ctx.lineTo(px + ts * 0.8, py + ts * 0.62);
+        ctx.stroke();
+      }
+    }
+  }
+  // entrance marker
+  const enx = ox + 1.5 * ts, eny = oy + 1.5 * ts;
+  ctx.strokeStyle = 'rgba(126,231,135,0.75)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(enx, eny, ts * 0.34, 0, 6.284); ctx.stroke();
+  text('IN', enx, eny + 1, Math.max(9, ts * 0.34), 'rgba(126,231,135,0.9)', 'center', 800);
+
+  drawHintPath(ox, oy, ts);
+  drawClickPath(ox, oy, ts);
+  drawTorches(ox, oy, ts);
+  drawExit(ox, oy, ts);
+  for (const s of S.shards) if (!s.got) drawShard(s, ox, oy, ts);
+  for (const tr of S.trail) {
+    glowDot(ox + tr.x * ts, oy + tr.y * ts, ts * 0.75, 'rgba(255,170,70,0.55)', tr.life * 1.4);
+  }
+  for (const w of S.wisps) drawWisp(w, ox, oy, ts);
+  drawPlayer(ox, oy, ts);
+  // particles (tile space)
+  for (const pt of S.particles) {
+    ctx.save(); ctx.globalAlpha = clamp(pt.life / pt.max, 0, 1);
+    ctx.fillStyle = pt.col;
+    ctx.beginPath(); ctx.arc(ox + pt.x * ts, oy + pt.y * ts, Math.max(1.2, pt.size * ts), 0, 6.284); ctx.fill();
+    ctx.restore();
+  }
+  // lantern light pool + vignette over the board
+  const lx = ox + p.x * ts, ly = oy + p.y * ts;
+  const flick = 1 + Math.sin(S.t * 11) * 0.02 + Math.sin(S.t * 23.7) * 0.015;
+  glowDot(lx, ly, ts * 5.4 * flick, 'rgba(255,176,84,0.30)', 0.85);
+  glowDot(lx, ly, ts * 2.1 * flick, 'rgba(255,214,150,0.35)', 0.8);
+  const vg = ctx.createRadialGradient(lx, ly, ts * 4.5, lx, ly, ts * 15);
+  vg.addColorStop(0, 'rgba(2,4,10,0)'); vg.addColorStop(1, 'rgba(2,4,10,0.22)');
+  ctx.fillStyle = vg; ctx.fillRect(ox - 12, oy - 12, ts * g.gw + 24, ts * g.gh + 24);
+  // floaters
+  for (const f of S.floaters) {
+    ctx.save(); ctx.globalAlpha = clamp(f.life, 0, 1);
+    ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6;
+    text(f.text, ox + f.x * ts, oy + f.y * ts, 19, f.col, 'center', 800);
+    ctx.restore();
+  }
+  ctx.restore();
+  if (S.flash > 0) {
+    ctx.save(); ctx.globalAlpha = S.flash * 0.28; ctx.fillStyle = S.flashCol;
+    ctx.fillRect(0, 0, W, H); ctx.restore();
+  }
+}
+function drawHintPath(ox, oy, ts) {
+  if (!S.hintPath || S.hintPath.length < 2) return;
+  const fade = clamp((S.hintUntil - S.t) / 1.2, 0.25, 1);
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,200,90,' + (0.85 * fade) + ')';
+  ctx.lineWidth = Math.max(2.5, ts * 0.13); ctx.lineCap = 'round';
+  ctx.setLineDash([1, ts * 0.42]); ctx.lineDashOffset = -S.t * ts * 1.6;
+  ctx.shadowColor = 'rgba(255,170,60,0.8)'; ctx.shadowBlur = 9;
+  ctx.beginPath();
+  S.hintPath.forEach(([x, y], i) => {
+    const px = ox + (x + 0.5) * ts, py = oy + (y + 0.5) * ts;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  });
+  ctx.stroke(); ctx.restore();
+}
+function drawClickPath(ox, oy, ts) {
+  if (!S.clickPath.length) return;
+  ctx.save(); ctx.fillStyle = 'rgba(120,220,255,0.8)';
+  for (let i = 0; i < S.clickPath.length; i += 2) {
+    const [x, y] = S.clickPath[i];
+    ctx.beginPath(); ctx.arc(ox + (x + 0.5) * ts, oy + (y + 0.5) * ts, 3, 0, 6.284); ctx.fill();
+  }
+  const [lx, ly] = S.clickPath[S.clickPath.length - 1];
+  ctx.strokeStyle = 'rgba(120,220,255,0.9)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(ox + (lx + 0.5) * ts, oy + (ly + 0.5) * ts, ts * 0.3, 0, 6.284); ctx.stroke();
+  ctx.restore();
+}
+function drawTorches(ox, oy, ts) {
+  for (const t of S.torches) {
+    const px = ox + (t.x + 0.5) * ts, py = oy + (t.y + 0.5) * ts;
+    const fl = 1 + Math.sin(S.t * 13 + t.phase * 7) * 0.22;
+    glowDot(px, py, ts * 1.5 * fl, 'rgba(255,150,60,0.4)', 0.75);
+    ctx.fillStyle = '#5a3d22'; ctx.fillRect(px - 2, py, 4, ts * 0.34);
+    const gr = ctx.createRadialGradient(px, py - ts * 0.12, 0, px, py - ts * 0.12, ts * 0.3 * fl);
+    gr.addColorStop(0, '#fff3c4'); gr.addColorStop(0.45, '#ffb84d'); gr.addColorStop(1, 'rgba(255,110,40,0)');
+    ctx.fillStyle = gr;
+    ctx.beginPath(); ctx.ellipse(px, py - ts * 0.14, ts * 0.16 * fl, ts * 0.27 * fl, 0, 0, 6.284); ctx.fill();
+  }
+}
+function drawShard(s, ox, oy, ts) {
+  const bob = Math.sin(S.t * 2.6 + s.phase) * ts * 0.09;
+  const px = ox + (s.x + 0.5) * ts, py = oy + (s.y + 0.5) * ts + bob;
+  const pulse = 1 + Math.sin(S.t * 3.4 + s.phase) * 0.14;
+  // beacon of light so a hidden shard can be hunted by its glow
+  const beam = ctx.createLinearGradient(px, py - ts * 2.6, px, py);
+  beam.addColorStop(0, 'rgba(255,190,80,0)'); beam.addColorStop(1, 'rgba(255,190,80,0.34)');
+  ctx.fillStyle = beam;
+  ctx.beginPath();
+  ctx.moveTo(px - ts * 0.1, py - ts * 2.6); ctx.lineTo(px + ts * 0.1, py - ts * 2.6);
+  ctx.lineTo(px + ts * 0.42, py); ctx.lineTo(px - ts * 0.42, py);
+  ctx.closePath(); ctx.fill();
+  glowDot(px, py, ts * 1.5 * pulse, 'rgba(255,190,80,0.6)', 0.95);
+  ctx.save(); ctx.translate(px, py); ctx.rotate(Math.sin(S.t * 1.8 + s.phase) * 0.35);
+  const r = ts * 0.34 * pulse;
+  const gr = ctx.createLinearGradient(0, -r, 0, r);
+  gr.addColorStop(0, '#fff6d8'); gr.addColorStop(0.5, '#ffd166'); gr.addColorStop(1, '#ff8a3d');
+  ctx.fillStyle = gr; ctx.shadowColor = 'rgba(255,170,60,0.9)'; ctx.shadowBlur = 16;
+  ctx.beginPath();
+  ctx.moveTo(0, -r); ctx.lineTo(r * 0.62, 0); ctx.lineTo(0, r); ctx.lineTo(-r * 0.62, 0);
+  ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(255,246,216,0.95)'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(0, -r); ctx.lineTo(0, r); ctx.moveTo(-r * 0.62, 0); ctx.lineTo(r * 0.62, 0); ctx.stroke();
+  ctx.restore();
+  // sparkle cross
+  const sp = ts * (0.5 + 0.16 * Math.sin(S.t * 4 + s.phase));
+  ctx.strokeStyle = 'rgba(255,230,170,0.8)'; ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(px - sp, py); ctx.lineTo(px + sp, py);
+  ctx.moveTo(px, py - sp); ctx.lineTo(px, py + sp); ctx.stroke();
+}
+function drawExit(ox, oy, ts) {
+  const px = ox + (S.exit.x + 0.5) * ts, py = oy + (S.exit.y + 0.5) * ts;
+  const open = shardsGot() >= 3;
+  const col = open ? COL.cyan : '#7d8aa8';
+  glowDot(px, py, ts * (open ? 2.1 : 1.25), open ? 'rgba(77,227,255,0.5)' : 'rgba(110,130,170,0.35)', 0.9);
+  ctx.save(); ctx.translate(px, py);
+  for (let i = 0; i < 3; i++) {
+    ctx.save(); ctx.rotate(S.t * (open ? 1.5 : 0.45) * (i % 2 ? -1 : 1) + i * 2.1);
+    ctx.strokeStyle = col; ctx.globalAlpha = 0.9 - i * 0.22; ctx.lineWidth = 3 - i * 0.6;
+    ctx.shadowColor = col; ctx.shadowBlur = open ? 14 : 5;
+    ctx.beginPath(); ctx.arc(0, 0, ts * (0.46 - i * 0.11), 0.4, 4.4); ctx.stroke();
+    ctx.restore();
+  }
+  const gr = ctx.createRadialGradient(0, 0, 0, 0, 0, ts * 0.3);
+  gr.addColorStop(0, open ? '#e8fbff' : '#aeb9cf'); gr.addColorStop(1, 'rgba(40,60,100,0)');
+  ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(0, 0, ts * 0.3, 0, 6.284); ctx.fill();
+  ctx.restore();
+  if (!open) {
+    // padlock glyph
+    ctx.fillStyle = '#d7deee';
+    rr(px - 7, py - 2, 14, 11, 3); ctx.fill();
+    ctx.strokeStyle = '#d7deee'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(px, py - 3, 6, Math.PI, 0); ctx.stroke();
+    ctx.fillStyle = '#24304f'; ctx.beginPath(); ctx.arc(px, py + 3.5, 2.6, 0, 6.284); ctx.fill();
+  }
+  text(open ? 'EXIT OPEN' : 'EXIT · ' + shardsGot() + '/3 ✦', px, py - ts * 0.72, Math.max(11, ts * 0.42), col, 'center', 800);
+}
+function drawWisp(w, ox, oy, ts) {
+  const px = ox + w.x * ts, py = oy + w.y * ts + Math.sin(S.t * 3.2 + w.phase) * ts * 0.07;
+  glowDot(px, py, ts * 1.25, 'rgba(255,93,162,0.5)', 0.9);
+  ctx.save(); ctx.translate(px, py);
+  const r = ts * 0.36;
+  const gr = ctx.createRadialGradient(-r * 0.3, -r * 0.4, r * 0.1, 0, 0, r * 1.25);
+  gr.addColorStop(0, '#ffe3f1'); gr.addColorStop(0.45, '#ff8fc0'); gr.addColorStop(1, 'rgba(190,40,110,0.25)');
+  ctx.fillStyle = gr; ctx.shadowColor = 'rgba(255,93,162,0.85)'; ctx.shadowBlur = 15;
+  ctx.beginPath();
+  ctx.moveTo(0, -r * 1.12);
+  ctx.bezierCurveTo(r * 0.95, -r * 0.7, r * 0.9, r * 0.35, r * 0.55, r * 0.95);
+  ctx.lineTo(r * 0.24, r * 0.62); ctx.lineTo(0, r * 1.02); ctx.lineTo(-r * 0.24, r * 0.62);
+  ctx.lineTo(-r * 0.55, r * 0.95);
+  ctx.bezierCurveTo(-r * 0.9, r * 0.35, -r * 0.95, -r * 0.7, 0, -r * 1.12);
+  ctx.fill(); ctx.shadowBlur = 0;
+  // eyes track the player
+  const ex = clamp(S.player.x - w.x, -1, 1) * r * 0.14, ey = clamp(S.player.y - w.y, -1, 1) * r * 0.1;
+  ctx.fillStyle = '#2b0a1c';
+  ctx.beginPath(); ctx.ellipse(-r * 0.32 + ex, -r * 0.18 + ey, r * 0.14, r * 0.22, 0, 0, 6.284); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(r * 0.32 + ex, -r * 0.18 + ey, r * 0.14, r * 0.22, 0, 0, 6.284); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(-r * 0.36 + ex, -r * 0.28 + ey, r * 0.05, 0, 6.284); ctx.fill();
+  ctx.beginPath(); ctx.arc(r * 0.28 + ex, -r * 0.28 + ey, r * 0.05, 0, 6.284); ctx.fill();
+  ctx.strokeStyle = '#2b0a1c'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(ex, r * 0.34, r * 0.2, 0.25, Math.PI - 0.25); ctx.stroke();
+  ctx.restore();
+}
+function drawPlayer(ox, oy, ts) {
+  const p = S.player;
+  const px = ox + p.x * ts, py = oy + p.y * ts;
+  if (p.invuln > 0 && Math.floor(S.t * 12) % 2 === 0) ctx.globalAlpha = 0.45;
+  const bob = p.moving ? Math.abs(Math.sin(S.t * 13)) * ts * 0.06 : Math.sin(S.t * 2.4) * ts * 0.02;
+  const r = ts * 0.4;
+  // shadow + golden locator ring
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.beginPath(); ctx.ellipse(px, py + r * 0.95, r * 0.85, r * 0.3, 0, 0, 6.284); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,205,110,0.85)'; ctx.lineWidth = 2.4;
+  ctx.shadowColor = 'rgba(255,180,80,0.9)'; ctx.shadowBlur = 10;
+  ctx.beginPath(); ctx.ellipse(px, py + r * 0.92, r * 1.02, r * 0.36, 0, 0, 6.284); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.save(); ctx.translate(px, py - bob);
+  // cloak
+  const gr = ctx.createLinearGradient(0, -r * 1.3, 0, r * 1.1);
+  gr.addColorStop(0, '#3f7d8c'); gr.addColorStop(0.6, '#27586b'); gr.addColorStop(1, '#17394a');
+  ctx.fillStyle = gr; ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 8;
+  ctx.beginPath();
+  ctx.moveTo(0, -r * 1.32);
+  ctx.bezierCurveTo(r * 0.95, -r * 1.05, r * 1.0, r * 0.4, r * 0.82, r * 1.02);
+  ctx.lineTo(-r * 0.82, r * 1.02);
+  ctx.bezierCurveTo(-r * 1.0, r * 0.4, -r * 0.95, -r * 1.05, 0, -r * 1.32);
+  ctx.fill(); ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(255,184,77,0.65)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(-r * 0.82, r * 1.02); ctx.lineTo(r * 0.82, r * 1.02); ctx.stroke();
+  // hood + face
+  ctx.fillStyle = '#2c6478';
+  ctx.beginPath(); ctx.arc(0, -r * 0.78, r * 0.62, 0, 6.284); ctx.fill();
+  ctx.fillStyle = '#f2c99a';
+  ctx.beginPath(); ctx.arc(p.face * r * 0.08, -r * 0.72, r * 0.44, 0, 6.284); ctx.fill();
+  ctx.fillStyle = '#26324a';
+  ctx.beginPath(); ctx.arc(p.face * r * 0.22 - r * 0.16, -r * 0.78, r * 0.07, 0, 6.284); ctx.fill();
+  ctx.beginPath(); ctx.arc(p.face * r * 0.22 + r * 0.16, -r * 0.78, r * 0.07, 0, 6.284); ctx.fill();
+  ctx.strokeStyle = '#a86b3f'; ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.arc(p.face * r * 0.1, -r * 0.6, r * 0.16, 0.3, Math.PI - 0.6); ctx.stroke();
+  // scarf
+  ctx.fillStyle = '#e2574c';
+  rr(-r * 0.5, -r * 0.36, r * 1.0, r * 0.3, r * 0.14); ctx.fill();
+  ctx.fillRect(-p.face * r * 0.62, -r * 0.2, r * 0.24, r * 0.62);
+  // lantern arm
+  const lx = p.face * r * 1.05, ly = r * 0.28 + Math.sin(S.t * 3.1) * r * 0.06;
+  ctx.strokeStyle = '#f2c99a'; ctx.lineWidth = r * 0.2; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(p.face * r * 0.55, r * 0.05); ctx.lineTo(lx, ly - r * 0.34); ctx.stroke();
+  glowDot(lx, ly, r * 1.9, 'rgba(255,190,90,0.75)', 0.95);
+  ctx.fillStyle = '#3a2c18'; rr(lx - r * 0.3, ly - r * 0.42, r * 0.6, r * 0.84, 4); ctx.fill();
+  const lg = ctx.createRadialGradient(lx, ly, 0, lx, ly, r * 0.42);
+  lg.addColorStop(0, '#fff8dc'); lg.addColorStop(0.55, '#ffc766'); lg.addColorStop(1, '#ff8a3d');
+  ctx.fillStyle = lg; rr(lx - r * 0.22, ly - r * 0.32, r * 0.44, r * 0.64, 3); ctx.fill();
+  ctx.strokeStyle = '#241a0c'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(lx, ly - r * 0.48, r * 0.18, Math.PI, 0); ctx.stroke();
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+/* ---------- sidebar HUD ---------- */
+function panel(x, y, w, h) {
+  ctx.save();
+  ctx.fillStyle = COL.panel; rr(x, y, w, h, 18); ctx.fill();
+  ctx.strokeStyle = COL.panelEdge; ctx.lineWidth = 1.6; rr(x, y, w, h, 18); ctx.stroke();
+  ctx.strokeStyle = 'rgba(120,150,210,0.14)'; ctx.lineWidth = 1; rr(x + 5, y + 5, w - 10, h - 10, 14); ctx.stroke();
+  ctx.restore();
+}
+function bar(x, y, w, h, frac, colA, colB) {
+  ctx.fillStyle = 'rgba(20,28,50,0.95)'; rr(x, y, w, h, h / 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(154,163,184,0.35)'; ctx.lineWidth = 1; rr(x, y, w, h, h / 2); ctx.stroke();
+  const fw = clamp(frac, 0, 1) * (w - 4);
+  if (fw > 2) {
+    const gr = ctx.createLinearGradient(x, y, x + w, y);
+    gr.addColorStop(0, colA); gr.addColorStop(1, colB);
+    ctx.fillStyle = gr; rr(x + 2, y + 2, fw, h - 4, (h - 4) / 2); ctx.fill();
+  }
+}
+function heart(x, y, r, filled) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(r / 10, r / 10);
+  ctx.beginPath();
+  ctx.moveTo(0, 7);
+  ctx.bezierCurveTo(-11, -2, -7, -10, 0, -4.5);
+  ctx.bezierCurveTo(7, -10, 11, -2, 0, 7);
+  ctx.closePath();
+  if (filled) {
+    const gr = ctx.createLinearGradient(0, -10, 0, 8);
+    gr.addColorStop(0, '#ff9db0'); gr.addColorStop(1, '#e83e5f');
+    ctx.fillStyle = gr; ctx.shadowColor = 'rgba(255,93,120,0.7)'; ctx.shadowBlur = 8;
+  } else ctx.fillStyle = 'rgba(90,102,130,0.4)';
+  ctx.fill(); ctx.restore();
+}
+function shardIcon(x, y, r, filled) {
+  ctx.save(); ctx.translate(x, y);
+  if (filled) { ctx.shadowColor = 'rgba(255,170,60,0.9)'; ctx.shadowBlur = 12; }
+  const gr = ctx.createLinearGradient(0, -r, 0, r);
+  if (filled) { gr.addColorStop(0, '#fff6d8'); gr.addColorStop(1, '#ff8a3d'); }
+  else { gr.addColorStop(0, 'rgba(120,132,160,0.5)'); gr.addColorStop(1, 'rgba(80,92,120,0.5)'); }
+  ctx.fillStyle = gr;
+  ctx.beginPath();
+  ctx.moveTo(0, -r); ctx.lineTo(r * 0.62, 0); ctx.lineTo(0, r); ctx.lineTo(-r * 0.62, 0);
+  ctx.closePath(); ctx.fill(); ctx.restore();
+}
+function drawMinimap(x, y, w, h) {
+  const g = S.maze;
+  ctx.fillStyle = 'rgba(6,10,22,0.95)'; rr(x, y, w, h, 12); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,184,77,0.35)'; ctx.lineWidth = 1.4; rr(x, y, w, h, 12); ctx.stroke();
+  const ts = Math.min((w - 16) / g.gw, (h - 16) / g.gh);
+  const ox = x + (w - ts * g.gw) / 2, oy = y + (h - ts * g.gh) / 2;
+  for (let ty = 0; ty < g.gh; ty++) for (let tx = 0; tx < g.gw; tx++) {
+    if (!S.explored[ty * g.gw + tx]) continue;
+    ctx.fillStyle = g.grid[ty * g.gw + tx] === 1 ? '#46598a' : '#1d2c4e';
+    ctx.fillRect(ox + tx * ts, oy + ty * ts, ts + 0.4, ts + 0.4);
+  }
+  // hint route on the map too
+  if (S.hintPath && S.hintPath.length > 1) {
+    ctx.strokeStyle = 'rgba(255,200,90,0.9)'; ctx.lineWidth = 2; ctx.setLineDash([3, 4]);
+    ctx.beginPath();
+    S.hintPath.forEach(([hx, hy], i) => {
+      const px = ox + (hx + 0.5) * ts, py = oy + (hy + 0.5) * ts;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+  const dot = (tx, ty, col, r) => {
+    ctx.fillStyle = col; ctx.shadowColor = col; ctx.shadowBlur = 7;
+    ctx.beginPath(); ctx.arc(ox + (tx + 0.5) * ts, oy + (ty + 0.5) * ts, r, 0, 6.284); ctx.fill();
+    ctx.shadowBlur = 0;
+  };
+  if (S.explored[S.exit.y * g.gw + S.exit.x]) dot(S.exit.x, S.exit.y, COL.cyan, 5);
+  for (const s of S.shards) if (!s.got && S.explored[s.y * g.gw + s.x]) dot(s.x, s.y, COL.amber, 4.2);
+  for (const wisp of S.wisps) {
+    const wx = Math.floor(wisp.x), wy = Math.floor(wisp.y);
+    if (S.explored[wy * g.gw + wx]) dot(wx, wy, COL.magenta, 4);
+  }
+  // player marker with pulse ring
+  const px = ox + S.player.x * ts, py = oy + S.player.y * ts;
+  ctx.strokeStyle = 'rgba(255,220,160,0.85)'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(px, py, 7 + Math.sin(S.t * 4) * 1.6, 0, 6.284); ctx.stroke();
+  ctx.fillStyle = '#fff3d6'; ctx.shadowColor = COL.amber; ctx.shadowBlur = 9;
+  ctx.beginPath(); ctx.arc(px, py, 4.4, 0, 6.284); ctx.fill(); ctx.shadowBlur = 0;
+  text('MAP · fills as you explore', x + w / 2, y + h - 13, 11.5, COL.faint, 'center', 700);
+}
+function drawSidebar() {
+  const x = SIDE.x, y = SIDE.y, w = SIDE.w;
+  panel(x, y, w, SIDE.h);
+  const ix = x + 26, iw = w - 52;
+  let cy = y + 36;
+  text('🏮 LANTERN LABYRINTH', ix, cy, 24, COL.amber, 'left', 800, 'Georgia, serif');
+  cy += 28;
+  text('Level ' + (S.level + 1) + ' / ' + LEVELS.length + ' — ' + LEVELS[S.level].name, ix, cy, 17, COL.ink, 'left', 700);
+  text(DIFFS[S.diff].name, x + w - 26, cy, 14, COL.teal, 'right', 800);
+  cy += 22;
+  text(LEVELS[S.level].tag, ix, cy, 13.5, COL.dim, 'left', 500);
+  cy += 30;
+  // timer
+  const urgent = S.timeLeft < 15 && S.mode === 'play';
+  const pulse = urgent ? 0.6 + 0.4 * Math.sin(S.t * 9) : 1;
+  text('⏳ FLAME', ix, cy, 13, COL.faint, 'left', 800);
+  ctx.save(); ctx.globalAlpha = pulse;
+  text(fmtTime(S.timeLeft), x + w - 26, cy, 30, urgent ? COL.red : COL.ink, 'right', 800);
+  ctx.restore();
+  cy += 22;
+  bar(ix, cy, iw, 14, S.timeLeft / S.timeTotal, urgent ? '#ff5d5d' : '#ff8a3d', urgent ? '#ff9d5c' : '#ffd166');
+  cy += 38;
+  // hearts + shards row
+  text('HEARTS', ix, cy - 14, 12, COL.faint, 'left', 800);
+  for (let i = 0; i < S.maxHearts; i++) heart(ix + 18 + i * 36, cy + 12, 15, i < S.hearts);
+  text('SUN SHARDS', ix + 190, cy - 14, 12, COL.faint, 'left', 800);
+  for (let i = 0; i < 3; i++) shardIcon(ix + 212 + i * 42, cy + 12, 16, i < shardsGot());
+  cy += 52;
+  // score / steps cards
+  const cardW = (iw - 14) / 2;
+  for (const [i, label, val, sub] of [
+    [0, 'SCORE', String(S.mode === 'play' || S.mode === 'pause' ? liveScore() : S.score), 'best ' + S.best],
+    [1, 'STEPS', String(S.steps), 'tiles walked'],
+  ]) {
+    const cx = ix + i * (cardW + 14);
+    ctx.fillStyle = 'rgba(24,34,60,0.9)'; rr(cx, cy, cardW, 60, 12); ctx.fill();
+    ctx.strokeStyle = 'rgba(120,150,210,0.22)'; ctx.lineWidth = 1; rr(cx, cy, cardW, 60, 12); ctx.stroke();
+    text(label, cx + 14, cy + 16, 11.5, COL.faint, 'left', 800);
+    text(val, cx + 14, cy + 39, 26, COL.ink, 'left', 800);
+    text(sub, cx + cardW - 12, cy + 44, 12, COL.dim, 'right', 600);
+  }
+  cy += 72;
+  // objective
+  ctx.fillStyle = shardsGot() >= 3 ? 'rgba(20,70,80,0.75)' : 'rgba(70,52,18,0.55)';
+  rr(ix, cy, iw, 44, 12); ctx.fill();
+  ctx.strokeStyle = shardsGot() >= 3 ? 'rgba(77,227,255,0.6)' : 'rgba(255,184,77,0.45)';
+  ctx.lineWidth = 1.4; rr(ix, cy, iw, 44, 12); ctx.stroke();
+  text(shardsGot() >= 3 ? '◎ Portal open — escape through the EXIT!' : '✦ Gather ' + (3 - shardsGot()) + ' more shard' + (3 - shardsGot() > 1 ? 's' : '') + ' to unseal the EXIT',
+    ix + iw / 2, cy + 23, 15.5, shardsGot() >= 3 ? COL.cyan : COL.amber, 'center', 800);
+  cy += 54;
+  drawMinimap(ix, cy, iw, 176);
+  cy += 194;
+  // dash + hint meters
+  text('⚡ DASH [Shift]', ix, cy, 12.5, COL.faint, 'left', 800);
+  bar(ix + 122, cy - 7, 104, 12, S.dashCd <= 0 ? 1 : 1 - S.dashCd / 2.4, '#2dd4bf', '#4de3ff');
+  if (S.dashCd > 0) text(S.dashCd.toFixed(1) + 's', ix + 174, cy + 1, 11, '#06222b', 'center', 800);
+  text('✧ HINTS [H] ' + '●'.repeat(S.hints) + '○'.repeat(3 - S.hints), x + w - 26, cy, 13.5, COL.amber, 'right', 800);
+  cy += 28;
+  // controls
+  const lines = [
+    ['WASD / Arrows', 'move the keeper'],
+    ['Click a tile', 'walk there (pathfinds for you)'],
+    ['Shift / Space', 'dash through danger'],
+    ['H', 'hint light — 3 per level'],
+    ['P / Esc · R · M', 'pause · restart · mute'],
+  ];
+  ctx.fillStyle = 'rgba(16,24,46,0.85)'; rr(ix, cy - 12, iw, lines.length * 21 + 18, 12); ctx.fill();
+  lines.forEach(([k, v], i) => {
+    text(k, ix + 14, cy + 8 + i * 21, 13.5, COL.amber, 'left', 800);
+    text(v, ix + 152, cy + 8 + i * 21, 13.5, COL.dim, 'left', 600);
+  });
+  cy += lines.length * 21 + 24;
+  const bw = (iw - 20) / 3;
+  drawButton(ix, cy, bw, 42, S.mode === 'pause' ? '▶ Resume' : '❚❚ Pause', () => togglePause(), { size: 15 });
+  drawButton(ix + bw + 10, cy, bw, 42, '↻ Restart', () => { setupLevel(S.level, S.diff, S.seed); S.mode = 'play'; }, { size: 15 });
+  drawButton(ix + (bw + 10) * 2, cy, bw, 42, S.muted ? '🔇 Muted' : '🔊 Sound', () => { S.muted = !S.muted; }, { size: 15 });
+}
+function liveScore() {
+  return Math.max(0, Math.round(shardsGot() * 250 * DIFFS[S.diff].scoreMul) - Math.min(400, S.steps));
+}
+function togglePause() {
+  if (S.mode === 'play') { S.mode = 'pause'; announce('Paused.'); }
+  else if (S.mode === 'pause') { S.mode = 'play'; announce('Resumed.'); }
+}
+function drawMessage() {
+  if (!S.message || S.t > S.messageUntil) return;
+  const a = clamp((S.messageUntil - S.t) / 0.5, 0, 1);
+  ctx.save(); ctx.globalAlpha = a;
+  ctx.font = '800 21px "Segoe UI", system-ui, sans-serif';
+  const tw = ctx.measureText(S.message).width + 52;
+  const x = BOARD.x + (BOARD.w - tw) / 2, y = 44;
+  ctx.fillStyle = 'rgba(10,15,30,0.88)'; rr(x, y, tw, 46, 23); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,184,77,0.65)'; ctx.lineWidth = 1.6; rr(x, y, tw, 46, 23); ctx.stroke();
+  text(S.message, BOARD.x + BOARD.w / 2, y + 24, 21, COL.ink, 'center', 800);
+  ctx.restore();
+}
+function drawTouchPad() {
+  if (!('ontouchstart' in window) || S.mode !== 'play') return;
+  const cx = 120, cy = H - 130, r = 34, gap = 76;
+  const pad = [['up', 0, -gap, '▲'], ['down', 0, gap, '▼'], ['left', -gap, 0, '◀'], ['right', gap, 0, '▶']];
+  for (const [dir, dx, dy, glyph] of pad) {
+    const x = cx + dx, y = cy + dy;
+    ctx.fillStyle = keys.has(dir) ? 'rgba(255,184,77,0.75)' : 'rgba(24,34,60,0.7)';
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 6.284); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,184,77,0.6)'; ctx.lineWidth = 2; ctx.stroke();
+    text(glyph, x, y + 1, 22, COL.ink, 'center', 800);
+    buttons.push({ x: x - r, y: y - r, w: r * 2, h: r * 2, hold: dir });
+  }
+  drawButton(W - 190, H - 92, 150, 54, '⚡ DASH', () => tryDash(), { size: 18 });
+}
+/* ---------- screens ---------- */
+function overlay(alpha) {
+  const gr = ctx.createLinearGradient(0, 0, W, H);
+  gr.addColorStop(0, 'rgba(4,7,16,' + alpha + ')');
+  gr.addColorStop(1, 'rgba(10,8,24,' + (alpha * 0.82) + ')');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+}
+function drawStart() {
+  overlay(0.62);
+  const px = 64, py = 56, pw = 660, ph = 688;
+  panel(px, py, pw, ph);
+  glowDot(px + pw / 2, py + 96, 300, 'rgba(255,170,70,0.28)', 0.8);
+  text('🏮', px + pw / 2, py + 62, 44, COL.amber, 'center', 400);
+  ctx.save();
+  ctx.shadowColor = 'rgba(255,150,60,0.65)'; ctx.shadowBlur = 26;
+  text('LANTERN', px + pw / 2, py + 128, 64, '#ffd9a0', 'center', 800, 'Georgia, serif');
+  text('LABYRINTH', px + pw / 2, py + 190, 64, COL.amber, 'center', 800, 'Georgia, serif');
+  ctx.restore();
+  text('Five seeded labyrinths. Three sun shards. One small flame.', px + pw / 2, py + 232, 17, COL.dim, 'center', 600);
+  // how to play cards
+  const cards = [
+    ['✦', 'Gather', '3 sun shards unseal\nthe exit portal'],
+    ['👻', 'Evade', 'Wisps hunt by scent —\na touch costs a heart'],
+    ['⏳', 'Escape', 'Reach the EXIT before\nthe flame timer dies'],
+  ];
+  cards.forEach(([icon, title, body], i) => {
+    const cx = px + 36 + i * 204, cy = py + 262;
+    ctx.fillStyle = 'rgba(24,34,60,0.9)'; rr(cx, cy, 188, 118, 14); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,184,77,0.3)'; ctx.lineWidth = 1.2; rr(cx, cy, 188, 118, 14); ctx.stroke();
+    text(icon, cx + 94, cy + 30, 30, COL.amber, 'center', 400);
+    text(title, cx + 94, cy + 62, 18, COL.ink, 'center', 800);
+    body.split('\n').forEach((ln, j) => text(ln, cx + 94, cy + 86 + j * 19, 13.5, COL.dim, 'center', 600));
+  });
+  let cy = py + 412;
+  text('DIFFICULTY', px + 40, cy, 13, COL.faint, 'left', 800);
+  DIFFS.forEach((d, i) => {
+    drawButton(px + 40 + i * 202, cy + 16, 188, 46, d.name, () => { S.diff = i; setupLevel(S.level, i, SEED); sfx.click(); },
+      { active: S.diff === i, size: 17 });
+  });
+  text(DIFFS[S.diff].blurb + '  ·  ' + DIFFS[S.diff].hearts + ' hearts  ·  score ×' + DIFFS[S.diff].scoreMul,
+    px + pw / 2, cy + 82, 14, COL.teal, 'center', 700);
+  cy += 112;
+  text('STARTING LEVEL', px + 40, cy, 13, COL.faint, 'left', 800);
+  LEVELS.forEach((l, i) => {
+    drawButton(px + 40 + i * 122, cy + 16, 108, 46, (i + 1) + ' · ' + l.cols + '×' + l.rows,
+      () => { setupLevel(i, S.diff, SEED); sfx.click(); }, { active: S.level === i, size: 15 });
+  });
+  text('Level ' + (S.level + 1) + ' — ' + LEVELS[S.level].name + '  ·  ' + LEVELS[S.level].wisps + ' wisp' + (LEVELS[S.level].wisps > 1 ? 's' : '')
+    + '  ·  flame ' + fmtTime(LEVELS[S.level].time * DIFFS[S.diff].timeMul), px + pw / 2, cy + 82, 14.5, COL.dim, 'center', 700);
+  drawButton(px + 130, py + ph - 92, pw - 260, 62, '▶  LIGHT THE LANTERN', () => { ensureAudio(); sfx.click(); startRun(S.level, S.diff); },
+    { primary: true, size: 23 });
+  if (S.best > 0) text('Best expedition score: ' + S.best, px + pw / 2, py + ph - 14, 13, COL.faint, 'center', 700);
+  // right panel: live preview of the chosen labyrinth + field guide
+  const rx = 752, ry = 56, rw = 464;
+  panel(rx, ry, rw, ph);
+  text('THE LABYRINTH AWAITS', rx + rw / 2, ry + 38, 15, COL.faint, 'center', 800);
+  text(LEVELS[S.level].name, rx + rw / 2, ry + 70, 27, COL.ink, 'center', 800, 'Georgia, serif');
+  drawMazePreview(rx + 32, ry + 96, rw - 64, 300);
+  text('Seeded maze — generated fresh, shards always hide deep.',
+    rx + rw / 2, ry + 420, 13.5, COL.dim, 'center', 600);
+  const legend = [
+    ['✦', COL.amber, 'Sun shard — collect all 3 to unseal the portal'],
+    ['◎', COL.cyan, 'Exit portal — sealed until the shards are yours'],
+    ['👻', COL.magenta, 'Wisp — hunts you down, a touch costs a heart'],
+    ['🏮', COL.amber, 'You, the keeper, and your dwindling flame'],
+    ['IN', COL.green, 'Entrance — where every descent begins'],
+  ];
+  legend.forEach(([icon, col, label], i) => {
+    text(icon, rx + 52, ry + 458 + i * 40, 20, col, 'center', 800);
+    text(label, rx + 84, ry + 458 + i * 40, 15, COL.ink, 'left', 600);
+  });
+  text('WASD / arrows / click to move · Shift dash · H hint · P pause',
+    rx + rw / 2, ry + ph - 28, 13.5, 'rgba(233,228,216,0.8)', 'center', 700);
+}
+function drawMazePreview(x, y, w, h) {
+  const g = S.maze;
+  ctx.fillStyle = 'rgba(6,10,22,0.95)'; rr(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,184,77,0.4)'; ctx.lineWidth = 1.6; rr(x, y, w, h, 14); ctx.stroke();
+  const ts = Math.min((w - 24) / g.gw, (h - 24) / g.gh);
+  const ox = x + (w - ts * g.gw) / 2, oy = y + (h - ts * g.gh) / 2;
+  for (let ty = 0; ty < g.gh; ty++) for (let tx = 0; tx < g.gw; tx++) {
+    const wall = g.grid[ty * g.gw + tx] === 1;
+    const hsh = hash2(tx, ty, S.seed + S.level);
+    ctx.fillStyle = wall
+      ? 'rgb(' + (74 + hsh * 22 | 0) + ',' + (92 + hsh * 24 | 0) + ',' + (140 + hsh * 30 | 0) + ')'
+      : 'rgb(' + (30 + hsh * 10 | 0) + ',' + (42 + hsh * 12 | 0) + ',' + (70 + hsh * 14 | 0) + ')';
+    ctx.fillRect(ox + tx * ts, oy + ty * ts, ts + 0.4, ts + 0.4);
+  }
+  for (const t of S.torches) {
+    glowDot(ox + (t.x + 0.5) * ts, oy + (t.y + 0.5) * ts, ts * 1.1, 'rgba(255,150,60,0.55)', 0.8);
+  }
+  const mark = (tx, ty, col, r) => {
+    ctx.fillStyle = col; ctx.shadowColor = col; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(ox + (tx + 0.5) * ts, oy + (ty + 0.5) * ts, r, 0, 6.284); ctx.fill();
+    ctx.shadowBlur = 0;
+  };
+  for (const s of S.shards) shardIcon(ox + (s.x + 0.5) * ts, oy + (s.y + 0.5) * ts, Math.max(7, ts * 0.55), true);
+  mark(S.exit.x, S.exit.y, COL.cyan, Math.max(5, ts * 0.42));
+  for (const wisp of S.wisps) mark(Math.floor(wisp.x), Math.floor(wisp.y), COL.magenta, Math.max(4.5, ts * 0.38));
+  mark(1, 1, COL.green, Math.max(4.5, ts * 0.38));
+  glowDot(ox + 1.5 * ts, oy + 1.5 * ts, ts * 2.6, 'rgba(255,190,90,0.5)', 0.9);
+}
+function drawPause() {
+  overlay(0.55);
+  const pw = 460, ph = 380, px = (W - pw) / 2, py = (H - ph) / 2;
+  panel(px, py, pw, ph);
+  text('❚❚', W / 2, py + 64, 40, COL.amber, 'center', 800);
+  text('The flame holds its breath', W / 2, py + 116, 26, COL.ink, 'center', 800, 'Georgia, serif');
+  text('Level ' + (S.level + 1) + ' — ' + LEVELS[S.level].name + '  ·  ' + fmtTime(S.timeLeft) + ' of flame left',
+    W / 2, py + 150, 15, COL.dim, 'center', 600);
+  drawButton(px + 70, py + 182, pw - 140, 54, '▶  Resume  [P]', () => togglePause(), { primary: true, size: 19 });
+  drawButton(px + 70, py + 248, pw - 140, 48, '↻  Restart level  [R]', () => { setupLevel(S.level, S.diff, S.seed); S.mode = 'play'; }, { size: 16 });
+  drawButton(px + 70, py + 308, pw - 140, 48, '🏠  Back to title', () => { setupLevel(S.level, S.diff, SEED); S.mode = 'start'; }, { size: 16 });
+}
+function star(x, y, r, filled, delay) {
+  const pop = clamp((S.t - delay) * 3, 0, 1);
+  const rr2 = r * (0.4 + 0.6 * pop);
+  ctx.save(); ctx.translate(x, y); ctx.rotate((1 - pop) * 0.8);
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = -Math.PI / 2 + i * Math.PI / 5;
+    const rad = i % 2 === 0 ? rr2 : rr2 * 0.46;
+    if (i === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
+    else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
+  }
+  ctx.closePath();
+  if (filled) {
+    const gr = ctx.createLinearGradient(0, -rr2, 0, rr2);
+    gr.addColorStop(0, '#fff3c4'); gr.addColorStop(1, '#ff9a3d');
+    ctx.fillStyle = gr; ctx.shadowColor = 'rgba(255,170,60,0.9)'; ctx.shadowBlur = 20;
+  } else ctx.fillStyle = 'rgba(90,102,130,0.45)';
+  ctx.fill(); ctx.restore();
+}
+function drawEnd() {
+  const R = S.result;
+  overlay(R.won ? 0.5 : 0.66);
+  const pw = 660, ph = 640, px = (W - pw) / 2, py = (H - ph) / 2;
+  panel(px, py, pw, ph);
+  if (R.won) glowDot(W / 2, py + 110, 320, 'rgba(77,227,255,0.25)', 0.8);
+  text(R.won ? '◎' : '🌑', W / 2, py + 58, 46, R.won ? COL.cyan : COL.dim, 'center', 400);
+  ctx.save();
+  ctx.shadowColor = R.won ? 'rgba(77,227,255,0.6)' : 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 22;
+  text(R.won ? 'YOU ESCAPED!' : 'THE FLAME DIED', W / 2, py + 118, 46, R.won ? '#d9f7ff' : COL.ink, 'center', 800, 'Georgia, serif');
+  ctx.restore();
+  text(R.won
+    ? 'Level ' + (R.level + 1) + ' — ' + LEVELS[R.level].name + ' cleared on ' + DIFFS[R.diff].name
+    : R.reason, W / 2, py + 156, 16.5, COL.dim, 'center', 600);
+  if (R.won) for (let i = 0; i < 3; i++) star(W / 2 + (i - 1) * 92, py + 212, i === 1 ? 40 : 32, i < R.stars, i * 0.22);
+  // stat tiles
+  const stats = [
+    ['TIME', fmtTime(R.timeUsed)], ['STEPS', String(R.steps)],
+    ['✦ SHARDS', R.shards + ' / 3'], ['♥ HEARTS', R.hearts + ' left'],
+  ];
+  stats.forEach(([label, val], i) => {
+    const cx = px + 40 + i * 150, cy = py + (R.won ? 258 : 196);
+    ctx.fillStyle = 'rgba(24,34,60,0.92)'; rr(cx, cy, 136, 74, 13); ctx.fill();
+    ctx.strokeStyle = 'rgba(120,150,210,0.25)'; ctx.lineWidth = 1; rr(cx, cy, 136, 74, 13); ctx.stroke();
+    text(label, cx + 68, cy + 22, 12.5, COL.faint, 'center', 800);
+    text(val, cx + 68, cy + 50, 25, COL.ink, 'center', 800);
+  });
+  // score breakdown
+  const rows = [
+    ['Sun shards × ' + R.shards, '+' + R.shardPts],
+    ['Flame to spare (' + fmtTime(S.timeLeft) + ')', R.won ? '+' + R.timePts : '—'],
+    ['Hearts unspent × ' + R.hearts, R.won ? '+' + R.heartPts : '—'],
+    ['Hints unspent', R.won ? '+' + R.hintPts : '—'],
+    ['Steps walked', '−' + R.stepPenalty],
+  ];
+  let ry = py + (R.won ? 356 : 294);
+  rows.forEach(([label, val]) => {
+    text(label, px + 70, ry, 16, COL.dim, 'left', 600);
+    text(val, px + pw - 70, ry, 16, COL.ink, 'right', 800);
+    ctx.strokeStyle = 'rgba(120,150,210,0.16)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(px + 70, ry + 15); ctx.lineTo(px + pw - 70, ry + 15); ctx.stroke();
+    ry += 31;
+  });
+  text('LEVEL SCORE', px + 70, ry + 8, 17, COL.amber, 'left', 800);
+  text(String(R.total), px + pw - 70, ry + 8, 32, COL.amber, 'right', 800);
+  if (R.won && S.level < LEVELS.length - 1) {
+    text('Expedition total so far: ' + S.totalScore + (S.best ? '   ·   best ' + S.best : ''), W / 2, ry + 34, 13.5, COL.dim, 'center', 700);
+    drawButton(px + 40, py + ph - 84, 280, 58, '▶  NEXT: ' + LEVELS[S.level + 1].name.replace(/^The /, '').toUpperCase(),
+      () => { setupLevel(S.level + 1, S.diff, S.seed); S.mode = 'play'; say('Level ' + (S.level + 1) + ' — find the shards ✦', 3); },
+      { primary: true, size: 18 });
+    drawButton(px + 340, py + ph - 84, 130, 58, '↻ Replay', () => { setupLevel(S.level, S.diff, S.seed); S.mode = 'play'; }, { size: 16 });
+    drawButton(px + 486, py + ph - 84, 134, 58, '🏠 Title', () => { setupLevel(0, S.diff, SEED); S.mode = 'start'; }, { size: 16 });
+  } else if (R.won) {
+    text('🏆 The whole labyrinth is lit. Expedition total: ' + S.totalScore, W / 2, ry + 40, 15.5, COL.teal, 'center', 800);
+    drawButton(px + 90, py + ph - 84, 230, 58, '↻  PLAY AGAIN', () => startRun(0, S.diff), { primary: true, size: 18 });
+    drawButton(px + 340, py + ph - 84, 230, 58, '🏠  Title', () => { setupLevel(0, S.diff, SEED); S.mode = 'start'; }, { size: 16 });
+  } else {
+    drawButton(px + 90, py + ph - 84, 230, 58, '↻  TRY AGAIN  [R]', () => { setupLevel(S.level, S.diff, S.seed); S.mode = 'play'; say('Again — find the shards ✦', 2.6); },
+      { primary: true, size: 18 });
+    drawButton(px + 340, py + ph - 84, 230, 58, '🏠  Title', () => { setupLevel(S.level, S.diff, SEED); S.mode = 'start'; }, { size: 16 });
+  }
+}
+/* ---------- input ---------- */
+let view = { scale: 1, ox: 0, oy: 0 };
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  view.scale = Math.min(canvas.width / W, canvas.height / H);
+  view.ox = (canvas.width - W * view.scale) / 2;
+  view.oy = (canvas.height - H * view.scale) / 2;
+}
+addEventListener('resize', resize);
+function toGame(e) {
+  const rect = canvas.getBoundingClientRect();
+  const cx = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const cy = (e.clientY - rect.top) * (canvas.height / rect.height);
+  return { x: (cx - view.ox) / view.scale, y: (cy - view.oy) / view.scale };
+}
+canvas.addEventListener('pointermove', e => { const p = toGame(e); mouse.x = p.x; mouse.y = p.y; });
+canvas.addEventListener('pointerdown', e => {
+  ensureAudio();
+  const p = toGame(e); mouse.x = p.x; mouse.y = p.y; mouse.down = true;
+  for (let i = buttons.length - 1; i >= 0; i--) {
+    const b = buttons[i];
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) {
+      if (b.hold) keys.add(b.hold);
+      else if (b.action) { sfx.click(); b.action(); }
+      return;
+    }
+  }
+  if (S.mode === 'play') clickToMove(p.x, p.y);
+});
+addEventListener('pointerup', () => {
+  mouse.down = false;
+  for (const d of ['up', 'down', 'left', 'right']) if (!keyHeld[d]) keys.delete(d);
+});
+function clickToMove(px, py) {
+  const { ts, ox, oy } = tileGeom();
+  const tx = Math.floor((px - ox) / ts), ty = Math.floor((py - oy) / ts);
+  if (tx < 0 || ty < 0 || tx >= S.maze.gw || ty >= S.maze.gh) return;
+  let target = [tx, ty];
+  if (isWall(tx, ty)) {
+    // snap to the nearest floor tile around the click
+    let found = null, bestD = 1e9;
+    for (let y = ty - 2; y <= ty + 2; y++) for (let x = tx - 2; x <= tx + 2; x++) {
+      if (isWall(x, y)) continue;
+      const d = dist2(x, y, tx, ty);
+      if (d < bestD) { bestD = d; found = [x, y]; }
+    }
+    if (!found) return;
+    target = found;
+  }
+  const res = bfs(S.maze, Math.floor(S.player.x), Math.floor(S.player.y));
+  const path = pathTo(S.maze, res, target[0], target[1]);
+  if (path && path.length > 1) {
+    S.clickPath = path.slice(1);
+    burst(target[0] + 0.5, target[1] + 0.5, 8, COL.cyan, 1.2, 0.45, 0.05);
+  }
+}
+const keyHeld = { up: false, down: false, left: false, right: false };
+const KEYMAP = {
+  ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down',
+  ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right',
+};
+addEventListener('keydown', e => {
+  ensureAudio();
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+  const dir = KEYMAP[e.code];
+  if (dir) { keys.add(dir); keyHeld[dir] = true; return; }
+  if (e.repeat) return;
+  if (e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.code === 'Space') tryDash();
+  else if (e.code === 'KeyH') useHint();
+  else if (e.code === 'KeyM') S.muted = !S.muted;
+  else if (e.code === 'KeyP' || e.code === 'Escape') togglePause();
+  else if (e.code === 'KeyR') {
+    if (S.mode === 'play' || S.mode === 'pause' || S.mode === 'lose' || S.mode === 'win') {
+      setupLevel(S.level, S.diff, S.seed); S.mode = 'play'; say('The lantern is relit', 2);
+    }
+  } else if (e.code === 'Enter') {
+    if (S.mode === 'start') startRun(S.level, S.diff);
+    else if (S.mode === 'win' && S.level < LEVELS.length - 1) {
+      setupLevel(S.level + 1, S.diff, S.seed); S.mode = 'play';
+    } else if (S.mode === 'lose') { setupLevel(S.level, S.diff, S.seed); S.mode = 'play'; }
+  }
+});
+addEventListener('keyup', e => {
+  const dir = KEYMAP[e.code];
+  if (dir) { keys.delete(dir); keyHeld[dir] = false; }
+});
+
+/* ---------- deterministic screenshot states (?shot=start|play|end&seed=1) ---------- */
+function exploreAlong(path, radius) {
+  const g = S.maze;
+  for (const [x, y] of path) {
+    for (let ty = y - radius; ty <= y + radius; ty++) for (let tx = x - radius; tx <= x + radius; tx++) {
+      if (tx < 0 || ty < 0 || tx >= g.gw || ty >= g.gh) continue;
+      if (dist2(tx, ty, x, y) <= radius * radius) S.explored[ty * g.gw + tx] = 1;
+    }
+  }
+}
+function shotMidRun() {
+  setupLevel(1, 1, SEED); // Mossveil Halls, Keeper
+  S.mode = 'play';
+  const g = S.maze;
+  // Walk the true route: start -> shard A -> shard B -> partway to shard C.
+  const route = [];
+  let from = [1, 1];
+  const order = [...S.shards].sort((a, b) =>
+    bfs(g, 1, 1).d[a.y * g.gw + a.x] - bfs(g, 1, 1).d[b.y * g.gw + b.x]);
+  for (let i = 0; i < 2; i++) {
+    const leg = pathTo(g, bfs(g, from[0], from[1]), order[i].x, order[i].y) || [];
+    route.push(...leg);
+    order[i].got = true;
+    from = [order[i].x, order[i].y];
+  }
+  const leg3 = pathTo(g, bfs(g, from[0], from[1]), order[2].x, order[2].y) || [];
+  const walked = Math.max(3, Math.floor(leg3.length * 0.45));
+  route.push(...leg3.slice(0, walked));
+  const here = route[route.length - 1];
+  S.player.x = here[0] + 0.5; S.player.y = here[1] + 0.5;
+  S.player.tileX = here[0]; S.player.tileY = here[1]; S.player.face = 1; S.player.moving = true;
+  exploreAlong(route, 4);
+  markExplored();
+  S.steps = 164; S.timeLeft = 71; S.hearts = 3; S.hints = 2;
+  S.hintPath = leg3.slice(walked - 1);
+  S.hintUntil = 1e9;
+  // Park the wisps where the camera can see them: one ahead, one behind.
+  const ahead = leg3[Math.min(leg3.length - 1, walked + 5)] || here;
+  const behind = route[Math.max(0, route.length - 9)] || here;
+  if (S.wisps[0]) { S.wisps[0].x = ahead[0] + 0.5; S.wisps[0].y = ahead[1] + 0.5; }
+  if (S.wisps[1]) { S.wisps[1].x = behind[0] + 0.5; S.wisps[1].y = behind[1] + 0.5; }
+  for (const w of S.wisps) S.explored[Math.floor(w.y) * g.gw + Math.floor(w.x)] = 1;
+  // A fresh shard burst + trail so the frame feels alive.
+  burst(order[1].x + 0.5, order[1].y + 0.5, 26, COL.amber, 2.2, 1.6, 0.08);
+  burst(S.player.x, S.player.y, 16, COL.amber, 1.6, 1.4, 0.07);
+  S.trail = route.slice(-7).map(([x, y], i) => ({ x: x + 0.5, y: y + 0.5, life: 0.1 + i * 0.05 }));
+  floater(S.player.x, S.player.y - 0.9, '+313  ✦ shard 2/3', COL.amber);
+  S.floaters[0].life = 1.4;
+  say('Shard 2 of 3 — one still hidden', 1e9);
+  S.dashCd = 0; S.t = 12.4;
+}
+function shotEnd() {
+  shotMidRun();
+  for (const s of S.shards) s.got = true;
+  S.player.x = S.exit.x + 0.5; S.player.y = S.exit.y + 0.5;
+  exploreAlong(pathTo(S.maze, bfs(S.maze, 1, 1), S.exit.x, S.exit.y) || [], 4);
+  markExplored();
+  S.steps = 231; S.timeLeft = 48; S.hearts = 3; S.hints = 2;
+  S.hintPath = null; S.message = ''; S.floaters = [];
+  S.totalScore = 0;
+  finishRun(true, '');
+  S.totalScore = S.result.total;
+  S.t = 12.4;
+  // freeze celebratory particles mid-burst for the still frame
+  for (const pt of S.particles) { pt.life = Math.max(pt.life, 0.9); pt.max = Math.max(pt.max, 1.2); }
+}
+
+/* ---------- main loop ---------- */
+function draw() {
+  buttons = [];
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#05070f'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(view.scale, 0, 0, view.scale, view.ox, view.oy);
+  drawBackdrop();
+  drawBoard();
+  if (S.mode !== 'start') drawSidebar();
+  drawMessage();
+  drawTouchPad();
+  if (S.mode === 'start') drawStart();
+  else if (S.mode === 'pause') drawPause();
+  else if (S.mode === 'win' || S.mode === 'lose') drawEnd();
+}
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+resize();
+if (SHOT === 'play') shotMidRun();
+else if (SHOT === 'end') shotEnd();
+else { setupLevel(0, 1, SEED); S.mode = 'start'; }
+draw();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
